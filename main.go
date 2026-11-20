@@ -35,6 +35,12 @@ type HomelabState struct {
 	Provider  string    `json:"provider"`
 	Nodes     int       `json:"nodes"`
 	CreatedAt time.Time `json:"createdAt"`
+	VMs       []VMState `json:"vms"`
+}
+
+type VMState struct {
+	Name string `json:"name"` // e.g. "dev-cp-1"
+	Role string `json:"role"` // "cp" or "worker"
 }
 
 // ======================================================================
@@ -117,7 +123,7 @@ func newCreateCommand() *cobra.Command {
 			case "aws":
 			case "gcp":
 			case "local":
-				return createLocal(cmd.OutOrStdout(), envName)
+				return createLocal(cmd.OutOrStdout(), envName, numNodes)
 			}
 			return nil
 		},

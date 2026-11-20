@@ -112,11 +112,11 @@ func stubWaitForNodeReady(t *testing.T, err error) {
 // stubKubeconfigSteps stubs the happy path for fetching the kubeconfig and
 // waiting for the node, and points HOME at a temp dir so tests never write to
 // the real ~/.homelab. It returns the temp home dir.
-func stubKubeconfigSteps(t *testing.T, name string) string {
+func stubKubeconfigSteps(t *testing.T, vm string) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	stubGetVMInfo(t, `{"info": {"`+name+`": {"ipv4": ["192.168.64.5"]}}}`, nil)
+	stubGetVMInfo(t, `{"info": {"`+vm+`": {"ipv4": ["192.168.64.5"]}}}`, nil)
 	stubGetKubeconfig(t, fakeKubeconfig, nil)
 	stubWaitForNodeReady(t, nil)
 	return home
@@ -133,6 +133,35 @@ func TestBuildMultipassLaunchArgs(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Expected args: %q, got: %q", want, got)
+	}
+}
+
+func TestPlanVMs(t *testing.T) {
+	tests := []struct {
+		name  string
+		nodes int
+		want  []VMState
+	}{
+		{"single node", 1, []VMState{
+			{Name: "dev-cp-1", Role: "cp"},
+		}},
+		{"two nodes", 2, []VMState{
+			{Name: "dev-cp-1", Role: "cp"},
+			{Name: "dev-worker-1", Role: "worker"},
+		}},
+		{"three nodes", 3, []VMState{
+			{Name: "dev-cp-1", Role: "cp"},
+			{Name: "dev-worker-1", Role: "worker"},
+			{Name: "dev-worker-2", Role: "worker"},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := planVMs("dev", tt.nodes)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Expected VMs: %+v, got: %+v", tt.want, got)
+			}
+		})
 	}
 }
 
@@ -262,9 +291,12 @@ func stubCheckNodeReady(t *testing.T, ready bool, err error) *bool {
 }
 
 func TestStatusLocal(t *testing.T) {
-	const running = `{"list": [{"name": "homelab", "state": "Running", "ipv4": ["192.168.64.5"]}]}`
+	const running = `{"list": [{"name": "homelab-cp-1", "state": "Running", "ipv4": ["192.168.64.5"]}]}`
+	const cpLine = "  VM:        homelab-cp-1 (cp)\n"
 	tests := []struct {
 		name          string
+		noState       bool
+		nodes         int // VMs recorded in state via planVMs; 0 means 1
 		list          string
 		listErr       error
 		ready         bool
@@ -277,31 +309,53 @@ func TestStatusLocal(t *testing.T) {
 			name:          "running and ready",
 			list:          running,
 			ready:         true,
-			want:          "  State:     Running\n  IP:        192.168.64.5\n  k3s node:  ✓ Ready\n",
+			want:          cpLine + "  State:     Running\n  IP:        192.168.64.5\n  k3s node:  ✓ Ready\n",
 			wantNodeCheck: true,
 		},
 		{
 			name:          "running but not ready",
 			list:          running,
 			ready:         false,
-			want:          "  State:     Running\n  IP:        192.168.64.5\n  k3s node:  ✗ NotReady\n",
+			want:          cpLine + "  State:     Running\n  IP:        192.168.64.5\n  k3s node:  ✗ NotReady\n",
 			wantNodeCheck: true,
 		},
 		{
 			name:          "running but unreachable",
 			list:          running,
 			readyErr:      errors.New("no route to host"),
-			want:          "  State:     Running\n  IP:        192.168.64.5\n  k3s node:  ? unknown (no route to host)\n",
+			want:          cpLine + "  State:     Running\n  IP:        192.168.64.5\n  k3s node:  ? unknown (no route to host)\n",
 			wantNodeCheck: true,
 		},
 		{
 			name: "stopped skips node check",
-			list: `{"list": [{"name": "homelab", "state": "Stopped", "ipv4": []}]}`,
-			want: "  State:     Stopped\n  IP:        none\n  k3s node:  - n/a\n",
+			list: `{"list": [{"name": "homelab-cp-1", "state": "Stopped", "ipv4": []}]}`,
+			want: cpLine + "  State:     Stopped\n  IP:        none\n  k3s node:  - n/a\n",
 		},
 		{
-			name:    "missing",
-			list:    `{"list": [{"name": "other", "state": "Running"}]}`,
+			// The VM is in state but gone from Multipass: report it, don't error.
+			name: "vm missing",
+			list: `{"list": [{"name": "other", "state": "Running"}]}`,
+			want: cpLine + "  State:     missing\n",
+		},
+		{
+			// Every VM in state is reported, each under its own VM line.
+			name:  "multiple vms",
+			nodes: 3,
+			list: `{"list": [
+				{"name": "homelab-cp-1", "state": "Running", "ipv4": ["192.168.64.5"]},
+				{"name": "homelab-worker-1", "state": "Stopped", "ipv4": []}
+			]}`,
+			ready: true,
+			want: cpLine + "  State:     Running\n  IP:        192.168.64.5\n  k3s node:  ✓ Ready\n" +
+				"  VM:        homelab-worker-1 (worker)\n  State:     Stopped\n  IP:        none\n  k3s node:  - n/a\n" +
+				"  VM:        homelab-worker-2 (worker)\n  State:     missing\n",
+			wantNodeCheck: true,
+		},
+		{
+			// Ownership comes from state: a matching VM without state is not a homelab.
+			name:    "no state file",
+			noState: true,
+			list:    running,
 			wantErr: `homelab "homelab" not found`,
 		},
 		{
@@ -312,6 +366,18 @@ func TestStatusLocal(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			if !tt.noState {
+				nodes := tt.nodes
+				if nodes == 0 {
+					nodes = 1
+				}
+				state := HomelabState{Name: "homelab", Provider: "local", CreatedAt: time.Now(), VMs: planVMs("homelab", nodes)}
+				if err := saveState(filepath.Join(home, ".homelab", "homelab"), state); err != nil {
+					t.Fatalf("saveState() error = %v", err)
+				}
+			}
 			stubListInstances(t, tt.list, tt.listErr)
 			called := stubCheckNodeReady(t, tt.ready, tt.readyErr)
 			var buf bytes.Buffer
@@ -349,7 +415,7 @@ func stubCreateSteps(t *testing.T, name, list string) (string, *[]string) {
 	stubVerify(t, nil)
 	stubVerifyK3s(t, true, nil)
 	stubInstallK3s(t, nil)
-	home := stubKubeconfigSteps(t, name)
+	home := stubKubeconfigSteps(t, name+"-cp-1")
 	return home, gotArgs
 }
 
@@ -357,7 +423,7 @@ func TestCreateLocalSavesState(t *testing.T) {
 	home, _ := stubCreateSteps(t, "mylab", `{"list": []}`)
 
 	before := time.Now()
-	if err := createLocal(io.Discard, "mylab"); err != nil {
+	if err := createLocal(io.Discard, "mylab", 1); err != nil {
 		t.Fatalf("createLocal() error = %v", err)
 	}
 
@@ -371,13 +437,17 @@ func TestCreateLocalSavesState(t *testing.T) {
 	if got.CreatedAt.Before(before) {
 		t.Errorf("state CreatedAt = %v, want at or after %v", got.CreatedAt, before)
 	}
+	wantVMs := []VMState{{Name: "mylab-cp-1", Role: "cp"}}
+	if !slices.Equal(got.VMs, wantVMs) {
+		t.Errorf("state VMs = %+v, want %+v", got.VMs, wantVMs)
+	}
 }
 
 func TestCreateLocalRejectsUnmanagedVM(t *testing.T) {
 	// A VM with this name exists, but homelab-builder never wrote state for it.
-	_, gotArgs := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab", "state": "Running"}]}`)
+	_, gotArgs := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab-cp-1", "state": "Running"}]}`)
 
-	err := createLocal(io.Discard, "mylab")
+	err := createLocal(io.Discard, "mylab", 1)
 	if err == nil || !strings.Contains(err.Error(), "not created by homelab-builder") {
 		t.Fatalf("createLocal() error = %v, want unmanaged VM error", err)
 	}
@@ -387,17 +457,17 @@ func TestCreateLocalRejectsUnmanagedVM(t *testing.T) {
 }
 
 func TestCreateLocalAcceptsManagedVM(t *testing.T) {
-	home, gotArgs := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab", "state": "Running"}]}`)
+	home, gotArgs := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab-cp-1", "state": "Running"}]}`)
 	dir := filepath.Join(home, ".homelab", "mylab")
 	if err := saveState(dir, HomelabState{Name: "mylab", Provider: "local", CreatedAt: time.Now()}); err != nil {
 		t.Fatalf("saveState() error = %v", err)
 	}
 
 	var buf bytes.Buffer
-	if err := createLocal(&buf, "mylab"); err != nil {
+	if err := createLocal(&buf, "mylab", 1); err != nil {
 		t.Fatalf("createLocal() error = %v", err)
 	}
-	if !strings.Contains(buf.String(), `• VM "mylab" already exists, skipping launch`) {
+	if !strings.Contains(buf.String(), `• VM "mylab-cp-1" already exists, skipping launch`) {
 		t.Errorf("output missing skip-launch message, got: %q", buf.String())
 	}
 	if *gotArgs != nil {
@@ -407,7 +477,7 @@ func TestCreateLocalAcceptsManagedVM(t *testing.T) {
 
 func TestCreateLocalCorruptState(t *testing.T) {
 	// A corrupt state file must stop create, not be treated as managed.
-	home, _ := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab", "state": "Running"}]}`)
+	home, _ := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab-cp-1", "state": "Running"}]}`)
 	gotVerify := stubVerify(t, nil)
 	dir := filepath.Join(home, ".homelab", "mylab")
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -417,7 +487,7 @@ func TestCreateLocalCorruptState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := createLocal(io.Discard, "mylab")
+	err := createLocal(io.Discard, "mylab", 1)
 	if err == nil || !strings.Contains(err.Error(), "parsing homelab state") {
 		t.Fatalf("createLocal() error = %v, want state parse error", err)
 	}
@@ -426,22 +496,22 @@ func TestCreateLocalCorruptState(t *testing.T) {
 	}
 }
 
-// stubDeleteVM replaces deleteVM with a fake that records the VM name and
-// returns err, so tests never delete a real VM.
-func stubDeleteVM(t *testing.T, err error) *string {
+// stubDeleteVM replaces deleteVM with a fake that records every VM name it is
+// called with and returns err, so tests never delete a real VM.
+func stubDeleteVM(t *testing.T, err error) *[]string {
 	t.Helper()
-	var gotName string
+	var gotNames []string
 	orig := deleteVM
 	deleteVM = func(vm string) error {
-		gotName = vm
+		gotNames = append(gotNames, vm)
 		return err
 	}
 	t.Cleanup(func() { deleteVM = orig })
-	return &gotName
+	return &gotNames
 }
 
 // setupDestroy fakes HOME and the multipass list, and optionally writes a state
-// file for "mylab". It returns the env dir.
+// file for "mylab" owning the single VM "mylab-cp-1". It returns the env dir.
 func setupDestroy(t *testing.T, list string, withState bool) string {
 	t.Helper()
 	home := t.TempDir()
@@ -449,14 +519,20 @@ func setupDestroy(t *testing.T, list string, withState bool) string {
 	stubListInstances(t, list, nil)
 	dir := filepath.Join(home, ".homelab", "mylab")
 	if withState {
-		if err := saveState(dir, HomelabState{Name: "mylab", Provider: "local", CreatedAt: time.Now()}); err != nil {
+		state := HomelabState{
+			Name:      "mylab",
+			Provider:  "local",
+			CreatedAt: time.Now(),
+			VMs:       []VMState{{Name: "mylab-cp-1", Role: "cp"}},
+		}
+		if err := saveState(dir, state); err != nil {
 			t.Fatalf("saveState() error = %v", err)
 		}
 	}
 	return dir
 }
 
-const listWithMylab = `{"list": [{"name": "mylab", "state": "Stopped"}]}`
+const listWithMylab = `{"list": [{"name": "mylab-cp-1", "state": "Stopped"}]}`
 
 func TestDestroyLocalManagedVM(t *testing.T) {
 	dir := setupDestroy(t, listWithMylab, true)
@@ -466,27 +542,61 @@ func TestDestroyLocalManagedVM(t *testing.T) {
 	if err := destroyLocal(&buf, "mylab"); err != nil {
 		t.Fatalf("destroyLocal() error = %v", err)
 	}
-	if *gotDelete != "mylab" {
-		t.Errorf("deleteVM called with %q, want %q", *gotDelete, "mylab")
+	if want := []string{"mylab-cp-1"}; !slices.Equal(*gotDelete, want) {
+		t.Errorf("deleteVM called with %q, want %q", *gotDelete, want)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("env dir still exists after destroy (stat err = %v)", err)
 	}
-	if !strings.Contains(buf.String(), "✓ VM \"mylab\" deleted\n") {
+	if !strings.Contains(buf.String(), "✓ VM \"mylab-cp-1\" deleted\n") {
 		t.Errorf("output missing delete message, got: %q", buf.String())
 	}
 }
 
-func TestDestroyLocalRejectsUnmanagedVM(t *testing.T) {
+func TestDestroyLocalIgnoresUnmanagedVM(t *testing.T) {
+	// A VM matching the naming convention exists, but there is no state file:
+	// ownership comes from state, so destroy must not touch it.
 	setupDestroy(t, listWithMylab, false)
 	gotDelete := stubDeleteVM(t, nil)
 
 	err := destroyLocal(io.Discard, "mylab")
-	if err == nil || !strings.Contains(err.Error(), "not created by homelab-builder") {
-		t.Fatalf("destroyLocal() error = %v, want unmanaged VM error", err)
+	if err == nil || !strings.Contains(err.Error(), `homelab "mylab" not found`) {
+		t.Fatalf("destroyLocal() error = %v, want homelab not found", err)
 	}
-	if *gotDelete != "" {
+	if len(*gotDelete) != 0 {
 		t.Errorf("deleteVM called with %q on an unmanaged VM", *gotDelete)
+	}
+}
+
+func TestDestroyLocalMultipleVMs(t *testing.T) {
+	// Every VM in state is deleted; one already gone is skipped, not an error.
+	// VMs that are not in state are never touched, even with a matching name.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	stubListInstances(t, `{"list": [
+		{"name": "mylab-cp-1", "state": "Running"},
+		{"name": "mylab-worker-2", "state": "Running"},
+		{"name": "mylab-worker-3", "state": "Running"}
+	]}`, nil)
+	dir := filepath.Join(home, ".homelab", "mylab")
+	state := HomelabState{Name: "mylab", Provider: "local", CreatedAt: time.Now(), VMs: planVMs("mylab", 3)}
+	if err := saveState(dir, state); err != nil {
+		t.Fatalf("saveState() error = %v", err)
+	}
+	gotDelete := stubDeleteVM(t, nil)
+
+	var buf bytes.Buffer
+	if err := destroyLocal(&buf, "mylab"); err != nil {
+		t.Fatalf("destroyLocal() error = %v", err)
+	}
+	if want := []string{"mylab-cp-1", "mylab-worker-2"}; !slices.Equal(*gotDelete, want) {
+		t.Errorf("deleteVM called with %q, want %q", *gotDelete, want)
+	}
+	if !strings.Contains(buf.String(), `VM "mylab-worker-1" not found`) {
+		t.Errorf("output missing not-found message for mylab-worker-1, got: %q", buf.String())
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("env dir still exists after destroy (stat err = %v)", err)
 	}
 }
 
@@ -499,13 +609,13 @@ func TestDestroyLocalVMAlreadyGone(t *testing.T) {
 	if err := destroyLocal(&buf, "mylab"); err != nil {
 		t.Fatalf("destroyLocal() error = %v", err)
 	}
-	if *gotDelete != "" {
+	if len(*gotDelete) != 0 {
 		t.Errorf("deleteVM called with %q, want no delete for a missing VM", *gotDelete)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("env dir still exists after destroy (stat err = %v)", err)
 	}
-	if !strings.Contains(buf.String(), "not found, cleaning up local files\n") {
+	if !strings.Contains(buf.String(), "not found, skipping\n") {
 		t.Errorf("output missing cleanup warning, got: %q", buf.String())
 	}
 }

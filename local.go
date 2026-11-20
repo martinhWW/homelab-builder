@@ -33,12 +33,16 @@ var deleteVM = deleteInstance
 // ======================================================================
 // Local provider lifecycle
 //
-// create, status, and destroy for Multipass-backed homelabs, plus the ownership check.
+// create, status, and destroy for Multipass-backed homelabs, plus the ownership
+// check and VM planning.
 // ======================================================================
 
-func createLocal(w io.Writer, name string) error {
-	// The Multipass instance name; same as the homelab name.
-	vm := name
+func createLocal(w io.Writer, name string, nodes int) error {
+
+	vms := planVMs(name, nodes)
+	cp := vms[0]
+	vm := cp.Name
+
 	// Check if Multipass is installed on the host machine
 	output, err := listInstances()
 	if err != nil {
@@ -69,7 +73,7 @@ func createLocal(w io.Writer, name string) error {
 		if err := launch(w, launchArgs); err != nil {
 			return err
 		}
-		err = saveState(dir, HomelabState{Name: name, Provider: "local", Nodes: 1, CreatedAt: time.Now()})
+		err = saveState(dir, HomelabState{Name: name, Provider: "local", Nodes: 1, CreatedAt: time.Now(), VMs: []VMState{cp}})
 		if err != nil {
 			return err
 		}
@@ -127,74 +131,92 @@ func createLocal(w io.Writer, name string) error {
 }
 
 func statusLocal(w io.Writer, name string) error {
-	// The Multipass instance name; same as the homelab name.
-	vm := name
+
+	dir, err := envDir(name)
+	if err != nil {
+		return err
+	}
+	state, err := loadState(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("homelab %q not found", name)
+	} else if err != nil {
+		return err
+	}
+
 	output, err := listInstances()
 	if err != nil {
 		return err
 	}
-	instance, found, err := findInstance(output, vm)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("homelab %q not found", name)
-	}
-	ip := "none"
-	if len(instance.IPv4) > 0 {
-		ip = instance.IPv4[0]
-	}
-	fmt.Fprintf(w, "  State:     %s\n  IP:        %s\n", instance.State, ip)
-	if instance.State == "Running" {
-		status, err := checkNodeReady(vm)
+
+	for _, vm := range state.VMs {
+
+		instance, found, err := findInstance(output, vm.Name)
 		if err != nil {
-			fmt.Fprintf(w, "  k3s node:  ? unknown (%v)\n", err)
-			return nil
+			return err
 		}
-		if status {
-			fmt.Fprintln(w, "  k3s node:  ✓ Ready")
+		fmt.Fprintf(w, "  VM:        %s (%s)\n", vm.Name, vm.Role)
+		if !found {
+			fmt.Fprintln(w, "  State:     missing")
+			continue
+		}
+		ip := "none"
+		if len(instance.IPv4) > 0 {
+			ip = instance.IPv4[0]
+		}
+
+		fmt.Fprintf(w, "  State:     %s\n  IP:        %s\n", instance.State, ip)
+		if instance.State == "Running" {
+			status, err := checkNodeReady(vm.Name)
+			if err != nil {
+				fmt.Fprintf(w, "  k3s node:  ? unknown (%v)\n", err)
+				continue
+			}
+			if status {
+				fmt.Fprintln(w, "  k3s node:  ✓ Ready")
+			} else {
+				fmt.Fprintln(w, "  k3s node:  ✗ NotReady")
+			}
 		} else {
-			fmt.Fprintln(w, "  k3s node:  ✗ NotReady")
+			fmt.Fprintln(w, "  k3s node:  - n/a")
 		}
-	} else {
-		fmt.Fprintln(w, "  k3s node:  - n/a")
 	}
 	return nil
 }
 
 func destroyLocal(w io.Writer, name string) error {
-	vm := name
-	output, err := listInstances()
-	if err != nil {
-		return err
-	}
+
 	dir, err := envDir(name)
 	if err != nil {
 		return err
 	}
-	exists, err := instanceExists(output, vm)
+	state, err := loadState(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("homelab %q not found", name)
+	} else if err != nil {
+		return err
+	}
+
+	output, err := listInstances()
 	if err != nil {
 		return err
 	}
-	if exists {
-		err = checkManagedInstance(dir, vm)
+
+	for _, vm := range state.VMs {
+
+		exists, err := instanceExists(output, vm.Name)
 		if err != nil {
 			return err
 		}
-		// Stop here if the delete fails: removing dir would orphan the VM.
-		if err := deleteVM(vm); err != nil {
-			return err
+		if exists {
+			if err := deleteVM(vm.Name); err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "✓ VM %q deleted\n", vm.Name)
+		} else {
+			fmt.Fprintf(w, "• VM %q not found, skipping\n", vm.Name)
 		}
-		fmt.Fprintf(w, "✓ VM %q deleted\n", vm)
-	} else {
-		_, err = loadState(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("homelab %q not found", name)
-		} else if err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "• VM %q not found, cleaning up local files\n", vm)
 	}
+
 	err = os.RemoveAll(dir)
 	if err != nil {
 		return fmt.Errorf("removing %q: %w", dir, err)
@@ -210,6 +232,16 @@ func checkManagedInstance(dir, vm string) error {
 		return fmt.Errorf("vm %q exists but was not created by homelab-builder", vm)
 	}
 	return err
+}
+
+// planVMs returns the VMs for a homelab: one control plane, then nodes-1 workers.
+func planVMs(name string, nodes int) []VMState {
+	vms := []VMState{{Name: name + "-cp-1", Role: "cp"}}
+
+	for i := 1; i < nodes; i++ {
+		vms = append(vms, VMState{Name: fmt.Sprintf("%s-worker-%d", name, i), Role: "worker"})
+	}
+	return vms
 }
 
 // ======================================================================
