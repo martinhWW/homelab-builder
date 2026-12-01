@@ -26,7 +26,7 @@ var installK3s = installK3sOnVm
 var getVmInfo = vmInfo
 var getKubeconfig = fetchKubeconfig
 var waitForNodeReadyCheck = waitForNodeReady
-var listInstances = checkMultipass
+var listInstances = listMultipassInstances
 var checkNodeReady = nodeReady
 var deleteVM = deleteInstance
 
@@ -37,56 +37,70 @@ var deleteVM = deleteInstance
 // check and VM planning.
 // ======================================================================
 
+// createLocal provisions a local homelab with Multipass and k3s:
+//  1. Launch any planned VMs that don't exist yet, saving state after each.
+//  2. Wait until the control-plane VM is reachable.
+//  3. Install k3s on the control plane (skipped if already installed).
+//  4. Save a kubeconfig on the host that points at the control plane's IP.
+//  5. Wait for the node to report Ready.
+//
+// Re-running it is safe: finished steps are skipped.
 func createLocal(w io.Writer, name string, nodes int) error {
 
 	vms := planVMs(name, nodes)
-	cp := vms[0]
-	vm := cp.Name
+	// cp = control plane
+	cpName := vms[0].Name
 
-	// Check if Multipass is installed on the host machine
-	output, err := listInstances()
+	// Check if there are existing Multipass VMs (fails if Multipass isn't installed)
+	// instances is the raw JSON from 'multipass list'
+	instances, err := listInstances()
 	if err != nil {
 		return err
 	}
 
-	dir, err := envDir(name)
+	// Returns full path of the specified homelab directory (~/.homelab/<name>); not created yet.
+	homelabDir, err := envDir(name)
 	if err != nil {
 		return err
 	}
 
 	// Check if a Multipass VM instance exists with the provided name
-	exists, err := instanceExists(output, vm)
+	exists, err := instanceExists(instances, cpName)
 	if err != nil {
 		return err
 	}
+	// If instance with provided name exists, check if it was created using homelab or directly using Multipass.
+	// If a VM with this name already exists, it must belong to this homelab
+	// (a state file exists). Ours: skip the launch. Not ours: return an error.
 	if exists {
-		err = checkManagedInstance(dir, vm)
+		err = checkManagedInstance(homelabDir, cpName)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "• VM %q already exists, skipping launch\n", vm)
+		fmt.Fprintf(w, "• VM %q already exists, skipping launch\n", cpName)
 	} else {
 		// Launch new Multipass VM instance
-		launchArgs := buildMultipassLaunchArgs(vm)
-		fmt.Fprintf(w, "→ Launching VM %q...\n", vm)
+		launchArgs := buildMultipassLaunchArgs(cpName)
+		fmt.Fprintf(w, "→ Launching VM %q...\n", cpName)
 		fmt.Fprintf(w, "  multipass %s\n", strings.Join(launchArgs, " "))
 		if err := launch(w, launchArgs); err != nil {
 			return err
 		}
-		err = saveState(dir, HomelabState{Name: name, Provider: "local", Nodes: 1, CreatedAt: time.Now(), VMs: []VMState{cp}})
+		// Saves state to state.json AFTER the instance launch is successful
+		err = saveState(homelabDir, HomelabState{Name: name, Provider: "local", Nodes: 1, CreatedAt: time.Now(), VMs: []VMState{vms[0]}})
 		if err != nil {
 			return err
 		}
 	}
 
 	// Verify VM instance is reachable
-	if err := verify(vm); err != nil {
+	if err := verify(cpName); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "✓ VM %q is up and reachable\n", vm)
+	fmt.Fprintf(w, "✓ VM %q is up and reachable\n", cpName)
 
 	// Check if K3s is already installed on VM instance
-	installed, err := verifyK3s(vm)
+	installed, err := verifyK3s(cpName)
 	if err != nil {
 		return err
 	}
@@ -94,32 +108,35 @@ func createLocal(w io.Writer, name string, nodes int) error {
 		fmt.Fprintln(w, "• k3s already installed, skipping")
 	} else {
 		fmt.Fprintln(w, "→ Installing k3s...")
-		err = installK3s(w, vm)
+		err = installK3s(w, cpName)
 		if err != nil {
 			return err
 		}
 		fmt.Fprintln(w, "✓ k3s installed")
 	}
 
-	info, err := getVmInfo(vm)
+	// Gets VMInfo in order to retrieve the IP of the Control Plane instance (which is always the first instance created)
+	info, err := getVmInfo(cpName)
 	if err != nil {
 		return err
 	}
-	ipString, err := parseVMIP(info, vm)
+	cpIP, err := parseVMIP(info, cpName)
 	if err != nil {
 		return err
 	}
-	kubeconfig, err := getKubeconfig(vm)
+	kubeconfig, err := getKubeconfig(cpName)
 	if err != nil {
 		return err
 	}
-	editedKubeconfig := setKubeconfigServer(kubeconfig, ipString)
-	pathToKubeconfig, err := saveKubeconfig(dir, editedKubeconfig)
+	// The retrieved Control Plane VM Instance IP Address is used to replace localhost (127.0.0.1) in the kubeconfig
+	editedKubeconfig := setKubeconfigServer(kubeconfig, cpIP)
+	// Kubeconfig is saved to the specified homelab directory where the state.json lives
+	pathToKubeconfig, err := saveKubeconfig(homelabDir, editedKubeconfig)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintln(w, "→ Waiting for node to be ready...")
-	err = waitForNodeReadyCheck(vm)
+	err = waitForNodeReadyCheck(cpName)
 	if err != nil {
 		return err
 	}
@@ -266,7 +283,7 @@ func runMultipass(args ...string) ([]byte, error) {
 	return output, nil
 }
 
-func checkMultipass() ([]byte, error) {
+func listMultipassInstances() ([]byte, error) {
 	_, err := exec.LookPath("multipass")
 	if err != nil {
 		return nil, fmt.Errorf("multipass not found: %w: install it from https://multipass.run/install", err)
