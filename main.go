@@ -190,16 +190,18 @@ func newListCommand() *cobra.Command {
 			fmt.Fprintln(tw, "NAME\tPROVIDER\tSTATE\tNODES")
 
 			for _, val := range currentStateList {
-				instance, found, err := findInstance(instancesList, val.Name)
-				if err != nil {
-					return err
+				running := 0
+				for _, vm := range val.VMs {
+					instance, found, err := findInstance(instancesList, vm.Name)
+					if err != nil {
+						return err
+					}
+					if found && instance.State == "Running" {
+						running++
+					}
 				}
-				state := "Not found"
 
-				if found {
-					state = instance.State
-				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%d\n", val.Name, val.Provider, state, val.Nodes)
+				fmt.Fprintf(tw, "%s\t%s\t%d/%d Running\t%d\n", val.Name, val.Provider, running, len(val.VMs), val.Nodes)
 			}
 			return tw.Flush()
 		},

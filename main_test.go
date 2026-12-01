@@ -753,15 +753,20 @@ func runList(t *testing.T) (string, error) {
 func TestListShowsManagedHomelabs(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	for _, name := range []string{"running", "stopped", "gone"} {
-		s := HomelabState{Name: name, Provider: "local", Nodes: 1}
-		if err := saveState(filepath.Join(home, ".homelab", name), s); err != nil {
+	for _, s := range []HomelabState{
+		{Name: "dev", Provider: "local", Nodes: 3, VMs: planVMs("dev", 3)},
+		{Name: "gone", Provider: "local", Nodes: 1, VMs: planVMs("gone", 1)},
+	} {
+		if err := saveState(filepath.Join(home, ".homelab", s.Name), s); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// "gone" is a VM named like the homelab but not in its state: it must not count.
 	stubListInstances(t, `{"list": [
-		{"name": "running", "state": "Running", "ipv4": ["192.168.64.5"]},
-		{"name": "stopped", "state": "Stopped", "ipv4": []},
+		{"name": "dev-cp-1", "state": "Running", "ipv4": ["192.168.64.5"]},
+		{"name": "dev-worker-1", "state": "Running", "ipv4": ["192.168.64.6"]},
+		{"name": "dev-worker-2", "state": "Stopped", "ipv4": []},
+		{"name": "gone", "state": "Running", "ipv4": ["192.168.64.8"]},
 		{"name": "unrelated", "state": "Running", "ipv4": ["192.168.64.9"]}
 	]}`, nil)
 
@@ -769,10 +774,9 @@ func TestListShowsManagedHomelabs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list error = %v", err)
 	}
-	want := "NAME     PROVIDER  STATE      NODES\n" +
-		"gone     local     Not found  1\n" +
-		"running  local     Running    1\n" +
-		"stopped  local     Stopped    1\n"
+	want := "NAME  PROVIDER  STATE        NODES\n" +
+		"dev   local     2/3 Running  3\n" +
+		"gone  local     0/1 Running  1\n"
 	if out != want {
 		t.Errorf("list output:\n%s\nwant:\n%s", out, want)
 	}
