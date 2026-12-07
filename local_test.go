@@ -437,6 +437,127 @@ func TestCreateLocalSavesState(t *testing.T) {
 	if got.CreatedAt.Before(before) {
 		t.Errorf("state CreatedAt = %v, want at or after %v", got.CreatedAt, before)
 	}
+	if got.Nodes != 1 {
+		t.Errorf("state Nodes = %d, want 1", got.Nodes)
+	}
+	wantVMs := []VMState{{Name: "mylab-cp-1", Role: "cp"}}
+	if !slices.Equal(got.VMs, wantVMs) {
+		t.Errorf("state VMs = %+v, want %+v", got.VMs, wantVMs)
+	}
+}
+
+// stubLaunchNames replaces launch with a fake that records the name of every VM
+// it is asked to launch, and fails (without recording) when asked for failOn.
+func stubLaunchNames(t *testing.T, failOn string) *[]string {
+	t.Helper()
+	var names []string
+	orig := launch
+	launch = func(w io.Writer, args []string) error {
+		name := args[slices.Index(args, "--name")+1]
+		if name == failOn {
+			return errors.New("launch failed")
+		}
+		names = append(names, name)
+		return nil
+	}
+	t.Cleanup(func() { launch = orig })
+	return &names
+}
+
+func TestCreateLocalMultiNode(t *testing.T) {
+	home, _ := stubCreateSteps(t, "mylab", `{"list": []}`)
+	launched := stubLaunchNames(t, "")
+
+	if err := createLocal(io.Discard, "mylab", 3); err != nil {
+		t.Fatalf("createLocal() error = %v", err)
+	}
+
+	wantNames := []string{"mylab-cp-1", "mylab-worker-1", "mylab-worker-2"}
+	if !slices.Equal(*launched, wantNames) {
+		t.Errorf("launched %v, want %v", *launched, wantNames)
+	}
+	got, err := loadState(filepath.Join(home, ".homelab", "mylab"))
+	if err != nil {
+		t.Fatalf("loadState() error = %v", err)
+	}
+	if got.Nodes != 3 {
+		t.Errorf("state Nodes = %d, want 3", got.Nodes)
+	}
+	wantVMs := []VMState{
+		{Name: "mylab-cp-1", Role: "cp"},
+		{Name: "mylab-worker-1", Role: "worker"},
+		{Name: "mylab-worker-2", Role: "worker"},
+	}
+	if !slices.Equal(got.VMs, wantVMs) {
+		t.Errorf("state VMs = %+v, want %+v", got.VMs, wantVMs)
+	}
+}
+
+func TestCreateLocalLaunchFailureKeepsLaunchedVMs(t *testing.T) {
+	// A launch failure partway through must leave every VM launched so far tracked.
+	home, _ := stubCreateSteps(t, "mylab", `{"list": []}`)
+	stubLaunchNames(t, "mylab-worker-2")
+
+	if err := createLocal(io.Discard, "mylab", 3); err == nil {
+		t.Fatal("createLocal() error = nil, want launch error")
+	}
+
+	got, err := loadState(filepath.Join(home, ".homelab", "mylab"))
+	if err != nil {
+		t.Fatalf("loadState() error = %v", err)
+	}
+	wantVMs := []VMState{
+		{Name: "mylab-cp-1", Role: "cp"},
+		{Name: "mylab-worker-1", Role: "worker"},
+	}
+	if !slices.Equal(got.VMs, wantVMs) {
+		t.Errorf("state VMs = %+v, want %+v", got.VMs, wantVMs)
+	}
+}
+
+func TestCreateLocalRerunSkipsManagedVMs(t *testing.T) {
+	// Rerun after a partial create: the managed control plane is kept, the missing worker launched.
+	home, _ := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab-cp-1", "state": "Running"}]}`)
+	launched := stubLaunchNames(t, "")
+	dir := filepath.Join(home, ".homelab", "mylab")
+	if err := saveState(dir, HomelabState{Name: "mylab", Provider: "local", Nodes: 2, CreatedAt: time.Now(), VMs: []VMState{{Name: "mylab-cp-1", Role: "cp"}}}); err != nil {
+		t.Fatalf("saveState() error = %v", err)
+	}
+
+	if err := createLocal(io.Discard, "mylab", 2); err != nil {
+		t.Fatalf("createLocal() error = %v", err)
+	}
+
+	if want := []string{"mylab-worker-1"}; !slices.Equal(*launched, want) {
+		t.Errorf("launched %v, want %v", *launched, want)
+	}
+	got, err := loadState(dir)
+	if err != nil {
+		t.Fatalf("loadState() error = %v", err)
+	}
+	wantVMs := []VMState{
+		{Name: "mylab-cp-1", Role: "cp"},
+		{Name: "mylab-worker-1", Role: "worker"},
+	}
+	if !slices.Equal(got.VMs, wantVMs) {
+		t.Errorf("state VMs = %+v, want %+v", got.VMs, wantVMs)
+	}
+}
+
+func TestCreateLocalRejectsUnmanagedWorker(t *testing.T) {
+	// A hand-made VM matching a worker name must not be adopted, even once state exists.
+	home, _ := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab-worker-1", "state": "Running"}]}`)
+	stubLaunchNames(t, "")
+
+	err := createLocal(io.Discard, "mylab", 2)
+	if err == nil || !strings.Contains(err.Error(), "not created by homelab-builder") {
+		t.Fatalf("createLocal() error = %v, want unmanaged VM error", err)
+	}
+
+	got, err := loadState(filepath.Join(home, ".homelab", "mylab"))
+	if err != nil {
+		t.Fatalf("loadState() error = %v", err)
+	}
 	wantVMs := []VMState{{Name: "mylab-cp-1", Role: "cp"}}
 	if !slices.Equal(got.VMs, wantVMs) {
 		t.Errorf("state VMs = %+v, want %+v", got.VMs, wantVMs)
@@ -459,7 +580,7 @@ func TestCreateLocalRejectsUnmanagedVM(t *testing.T) {
 func TestCreateLocalAcceptsManagedVM(t *testing.T) {
 	home, gotArgs := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab-cp-1", "state": "Running"}]}`)
 	dir := filepath.Join(home, ".homelab", "mylab")
-	if err := saveState(dir, HomelabState{Name: "mylab", Provider: "local", CreatedAt: time.Now()}); err != nil {
+	if err := saveState(dir, HomelabState{Name: "mylab", Provider: "local", CreatedAt: time.Now(), VMs: []VMState{{Name: "mylab-cp-1", Role: "cp"}}}); err != nil {
 		t.Fatalf("saveState() error = %v", err)
 	}
 

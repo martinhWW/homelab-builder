@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 )
@@ -64,35 +65,41 @@ func createLocal(w io.Writer, name string, nodes int) error {
 		return err
 	}
 
-	// Check if a Multipass VM instance exists with the provided name
-	exists, err := instanceExists(instances, cpName)
-	if err != nil {
-		return err
-	}
-	// If instance with provided name exists, check if it was created using homelab or directly using Multipass.
-	// If a VM with this name already exists, it must belong to this homelab
-	// (a state file exists). Ours: skip the launch. Not ours: return an error.
-	if exists {
-		err = checkManagedInstance(homelabDir, cpName)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "• VM %q already exists, skipping launch\n", cpName)
-	} else {
-		// Launch new Multipass VM instance
-		launchArgs := buildMultipassLaunchArgs(cpName)
-		fmt.Fprintf(w, "→ Launching VM %q...\n", cpName)
-		fmt.Fprintf(w, "  multipass %s\n", strings.Join(launchArgs, " "))
-		if err := launch(w, launchArgs); err != nil {
-			return err
-		}
-		// Saves state to state.json AFTER the instance launch is successful
-		err = saveState(homelabDir, HomelabState{Name: name, Provider: "local", Nodes: 1, CreatedAt: time.Now(), VMs: []VMState{vms[0]}})
-		if err != nil {
-			return err
-		}
-	}
+	launched := []VMState{}
 
+	for _, vm := range vms {
+		// Check if a Multipass VM instance exists with the provided name
+		exists, err := instanceExists(instances, vm.Name)
+		if err != nil {
+			return err
+		}
+		// If instance with provided name exists, check if it was created using homelab or directly using Multipass.
+		// If a VM with this name already exists, it must belong to this homelab
+		// (a state file exists). Ours: skip the launch. Not ours: return an error.
+		if exists {
+			err = checkManagedInstance(homelabDir, vm.Name)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "• VM %q already exists, skipping launch\n", vm.Name)
+		} else {
+			// Launch new Multipass VM instance
+			launchArgs := buildMultipassLaunchArgs(vm.Name)
+			fmt.Fprintf(w, "→ Launching VM %q...\n", vm.Name)
+			fmt.Fprintf(w, "  multipass %s\n", strings.Join(launchArgs, " "))
+			if err := launch(w, launchArgs); err != nil {
+				return err
+			}
+		}
+
+		launched = append(launched, vm)
+
+		// Saves state to state.json
+		err = saveState(homelabDir, HomelabState{Name: name, Provider: "local", Nodes: nodes, CreatedAt: time.Now(), VMs: launched})
+		if err != nil {
+			return err
+		}
+	}
 	// Verify VM instance is reachable
 	if err := verify(cpName); err != nil {
 		return err
@@ -244,8 +251,17 @@ func destroyLocal(w io.Writer, name string) error {
 }
 
 func checkManagedInstance(dir, vm string) error {
-	_, err := loadState(dir)
+	state, err := loadState(dir)
+
 	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("vm %q exists but was not created by homelab-builder", vm)
+	}
+	if err != nil {
+		return err
+	}
+
+	exists := slices.ContainsFunc(state.VMs, func(v VMState) bool { return v.Name == vm })
+	if !exists {
 		return fmt.Errorf("vm %q exists but was not created by homelab-builder", vm)
 	}
 	return err
