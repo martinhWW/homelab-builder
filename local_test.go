@@ -129,7 +129,7 @@ func TestBuildMultipassLaunchArgs(t *testing.T) {
 		"--name", "homelab-node-1",
 		"--cpus", "2",
 		"--memory", "4G",
-		"--disk", "30G",
+		"--disk", "15G",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Expected args: %q, got: %q", want, got)
@@ -415,8 +415,124 @@ func stubCreateSteps(t *testing.T, name, list string) (string, *[]string) {
 	stubVerify(t, nil)
 	stubVerifyK3s(t, true, nil)
 	stubInstallK3s(t, nil)
+	stubJoinSteps(t, "fake-token", nil)
 	home := stubKubeconfigSteps(t, name+"-cp-1")
 	return home, gotArgs
+}
+
+// agentInstall records one call to installK3sAgent.
+type agentInstall struct {
+	VM, CPIP, Token string
+}
+
+// joinCalls records what the worker-join stubs were called with.
+type joinCalls struct {
+	TokenReads []string
+	Agents     []agentInstall
+}
+
+// stubJoinSteps replaces getK3sNodeToken and installK3sAgent with fakes that
+// record their calls, so tests never read a real token or install an agent.
+// The token fake returns token; the agent fake returns agentErr.
+func stubJoinSteps(t *testing.T, token string, agentErr error) *joinCalls {
+	t.Helper()
+	calls := &joinCalls{}
+	origToken, origAgent := getK3sNodeToken, installK3sAgent
+	getK3sNodeToken = func(vm string) (string, error) {
+		calls.TokenReads = append(calls.TokenReads, vm)
+		return token, nil
+	}
+	installK3sAgent = func(w io.Writer, vm, cpIP, tok string) error {
+		if agentErr != nil {
+			return agentErr
+		}
+		calls.Agents = append(calls.Agents, agentInstall{vm, cpIP, tok})
+		return nil
+	}
+	t.Cleanup(func() { getK3sNodeToken, installK3sAgent = origToken, origAgent })
+	return calls
+}
+
+// stubVerifyK3sFor replaces verifyK3s with a fake that reports k3s installed
+// only on the named VMs.
+func stubVerifyK3sFor(t *testing.T, installed ...string) {
+	t.Helper()
+	orig := verifyK3s
+	verifyK3s = func(name string) (bool, error) {
+		return slices.Contains(installed, name), nil
+	}
+	t.Cleanup(func() { verifyK3s = orig })
+}
+
+func TestCreateLocalJoinsWorkers(t *testing.T) {
+	stubCreateSteps(t, "mylab", `{"list": []}`)
+	stubLaunchNames(t, "")
+	stubVerifyK3sFor(t)
+	calls := stubJoinSteps(t, "secret-token", nil)
+
+	var buf bytes.Buffer
+	if err := createLocal(&buf, "mylab", 3); err != nil {
+		t.Fatalf("createLocal() error = %v", err)
+	}
+
+	if want := []string{"mylab-cp-1"}; !slices.Equal(calls.TokenReads, want) {
+		t.Errorf("token read from %v, want %v", calls.TokenReads, want)
+	}
+	want := []agentInstall{
+		{"mylab-worker-1", "192.168.64.5", "secret-token"},
+		{"mylab-worker-2", "192.168.64.5", "secret-token"},
+	}
+	if !slices.Equal(calls.Agents, want) {
+		t.Errorf("agent installs = %+v, want %+v", calls.Agents, want)
+	}
+	if strings.Contains(buf.String(), "secret-token") {
+		t.Errorf("output contains the node token: %q", buf.String())
+	}
+}
+
+func TestCreateLocalSkipsJoinedWorkers(t *testing.T) {
+	stubCreateSteps(t, "mylab", `{"list": []}`)
+	stubLaunchNames(t, "")
+	stubVerifyK3sFor(t, "mylab-cp-1", "mylab-worker-1")
+	calls := stubJoinSteps(t, "secret-token", nil)
+
+	var buf bytes.Buffer
+	if err := createLocal(&buf, "mylab", 3); err != nil {
+		t.Fatalf("createLocal() error = %v", err)
+	}
+
+	want := []agentInstall{{"mylab-worker-2", "192.168.64.5", "secret-token"}}
+	if !slices.Equal(calls.Agents, want) {
+		t.Errorf("agent installs = %+v, want %+v", calls.Agents, want)
+	}
+	if !strings.Contains(buf.String(), `• k3s agent already installed on "mylab-worker-1", skipping`) {
+		t.Errorf("output missing skip-agent message, got: %q", buf.String())
+	}
+}
+
+func TestCreateLocalSingleNodeSkipsJoin(t *testing.T) {
+	stubCreateSteps(t, "mylab", `{"list": []}`)
+	calls := stubJoinSteps(t, "secret-token", nil)
+
+	if err := createLocal(io.Discard, "mylab", 1); err != nil {
+		t.Fatalf("createLocal() error = %v", err)
+	}
+
+	if calls.TokenReads != nil || calls.Agents != nil {
+		t.Errorf("join steps called for single node: %+v", *calls)
+	}
+}
+
+func TestCreateLocalAgentInstallFails(t *testing.T) {
+	stubCreateSteps(t, "mylab", `{"list": []}`)
+	stubLaunchNames(t, "")
+	stubVerifyK3sFor(t)
+	stubJoinSteps(t, "secret-token", errors.New("agent install failed"))
+
+	err := createLocal(io.Discard, "mylab", 2)
+	if err == nil || !strings.Contains(err.Error(), "agent install failed") {
+		t.Fatalf("createLocal() error = %v, want agent install error", err)
+	}
 }
 
 func TestCreateLocalSavesState(t *testing.T) {

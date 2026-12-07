@@ -70,7 +70,7 @@ func TestCreate(t *testing.T) {
 	}
 	want := "→ Creating homelab \"homelab\"...\n  Name:      homelab\n  Provider:  local\n  Nodes:     1\n" +
 		"→ Launching VM \"homelab-cp-1\"...\n" +
-		"  multipass launch 24.04 --name homelab-cp-1 --cpus 2 --memory 4G --disk 30G\n" +
+		"  multipass launch 24.04 --name homelab-cp-1 --cpus 2 --memory 4G --disk 15G\n" +
 		"✓ VM \"homelab-cp-1\" is up and reachable\n" +
 		"→ Installing k3s...\n" +
 		"✓ k3s installed\n" +
@@ -147,7 +147,7 @@ func TestCreateWithName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Error executing command: %v", err)
 	}
-	want := "multipass launch 24.04 --name mylab-cp-1 --cpus 2 --memory 4G --disk 30G\n"
+	want := "multipass launch 24.04 --name mylab-cp-1 --cpus 2 --memory 4G --disk 15G\n"
 	if !strings.Contains(buf.String(), want) {
 		t.Errorf("Expected output to contain %q, got: %q", want, buf.String())
 	}

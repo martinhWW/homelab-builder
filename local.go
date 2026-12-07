@@ -30,6 +30,8 @@ var waitForNodeReadyCheck = waitForNodeReady
 var listInstances = listMultipassInstances
 var checkNodeReady = nodeReady
 var deleteVM = deleteInstance
+var getK3sNodeToken = fetchK3sNodeToken
+var installK3sAgent = installK3sAgentOnVm
 
 // ======================================================================
 // Local provider lifecycle
@@ -132,6 +134,36 @@ func createLocal(w io.Writer, name string, nodes int) error {
 	if err != nil {
 		return err
 	}
+
+	if len(vms) > 1 {
+		token, err := getK3sNodeToken(cpName)
+		if err != nil {
+			return err
+		}
+		for _, vm := range vms[1:] {
+			err = verify(vm.Name)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "✓ VM %q is up and reachable\n", vm.Name)
+
+			exists, err := verifyK3s(vm.Name)
+			if err != nil {
+				return err
+			}
+			if exists {
+				fmt.Fprintf(w, "• k3s agent already installed on %q, skipping\n", vm.Name)
+				continue
+			}
+			fmt.Fprintf(w, "→ Installing k3s agent on %q...\n", vm.Name)
+			err = installK3sAgent(w, vm.Name, cpIP, token)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "✓ k3s agent installed on %q\n", vm.Name)
+		}
+	}
+
 	kubeconfig, err := getKubeconfig(cpName)
 	if err != nil {
 		return err
@@ -265,7 +297,7 @@ func checkManagedInstance(dir, vm string) error {
 	if !exists {
 		return fmt.Errorf("vm %q exists but was not created by homelab-builder", vm)
 	}
-	return err
+	return nil
 }
 
 // planVMs returns the VMs for a homelab: one control plane, then nodes-1 workers.
@@ -342,7 +374,7 @@ func buildMultipassLaunchArgs(vm string) []string {
 		"--memory",
 		"4G",
 		"--disk",
-		"30G",
+		"15G",
 	}
 }
 
@@ -428,6 +460,31 @@ func installK3sOnVm(w io.Writer, vm string) error {
 	}
 
 	return nil
+}
+
+func installK3sAgentOnVm(w io.Writer, vm, cpIP, token string) error {
+	downloadCmd := `curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh`
+	installCmd := fmt.Sprintf("K3S_URL=https://%s:6443 K3S_TOKEN='%s' sh /tmp/k3s-install.sh", cpIP, token)
+
+	// Pass "sh", "-c", and the full command string as separate arguments to multipass exec
+	cmd := exec.Command("multipass", "exec", vm, "--", "sh", "-c", downloadCmd+" && "+installCmd)
+	cmd.Stdout = w
+	cmd.Stderr = w
+
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to install k3s agent on %q: %w", vm, err)
+	}
+
+	return nil
+}
+
+func fetchK3sNodeToken(vm string) (string, error) {
+	token, err := runMultipass("exec", vm, "--", "sudo", "cat", "/var/lib/rancher/k3s/server/node-token")
+	if err != nil {
+		return "", fmt.Errorf("retrieving k3s token from VM %q: %w", vm, err)
+	}
+
+	return strings.TrimSpace(string(token)), nil
 }
 
 func nodeReadyCheck(vm string) error {
