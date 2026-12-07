@@ -544,6 +544,37 @@ func TestCreateLocalRerunSkipsManagedVMs(t *testing.T) {
 	}
 }
 
+func TestCreateLocalRerunAllVMsExist(t *testing.T) {
+	// Rerun of a complete homelab: nothing is launched and state keeps every VM.
+	list := `{"list": [{"name": "mylab-cp-1", "state": "Running"}, {"name": "mylab-worker-1", "state": "Running"}, {"name": "mylab-worker-2", "state": "Running"}]}`
+	home, _ := stubCreateSteps(t, "mylab", list)
+	launched := stubLaunchNames(t, "")
+	dir := filepath.Join(home, ".homelab", "mylab")
+	wantVMs := []VMState{
+		{Name: "mylab-cp-1", Role: "cp"},
+		{Name: "mylab-worker-1", Role: "worker"},
+		{Name: "mylab-worker-2", Role: "worker"},
+	}
+	if err := saveState(dir, HomelabState{Name: "mylab", Provider: "local", Nodes: 3, CreatedAt: time.Now(), VMs: wantVMs}); err != nil {
+		t.Fatalf("saveState() error = %v", err)
+	}
+
+	if err := createLocal(io.Discard, "mylab", 3); err != nil {
+		t.Fatalf("createLocal() error = %v", err)
+	}
+
+	if *launched != nil {
+		t.Errorf("launched %v, want no launches", *launched)
+	}
+	got, err := loadState(dir)
+	if err != nil {
+		t.Fatalf("loadState() error = %v", err)
+	}
+	if !slices.Equal(got.VMs, wantVMs) {
+		t.Errorf("state VMs = %+v, want %+v", got.VMs, wantVMs)
+	}
+}
+
 func TestCreateLocalRejectsUnmanagedWorker(t *testing.T) {
 	// A hand-made VM matching a worker name must not be adopted, even once state exists.
 	home, _ := stubCreateSteps(t, "mylab", `{"list": [{"name": "mylab-worker-1", "state": "Running"}]}`)

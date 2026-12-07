@@ -73,6 +73,9 @@ func createLocal(w io.Writer, name string, nodes int) error {
 		if err != nil {
 			return err
 		}
+
+		launched = append(launched, vm)
+
 		// If instance with provided name exists, check if it was created using homelab or directly using Multipass.
 		// If a VM with this name already exists, it must belong to this homelab
 		// (a state file exists). Ours: skip the launch. Not ours: return an error.
@@ -90,16 +93,14 @@ func createLocal(w io.Writer, name string, nodes int) error {
 			if err := launch(w, launchArgs); err != nil {
 				return err
 			}
-		}
-
-		launched = append(launched, vm)
-
-		// Saves state to state.json
-		err = saveState(homelabDir, HomelabState{Name: name, Provider: "local", Nodes: nodes, CreatedAt: time.Now(), VMs: launched})
-		if err != nil {
-			return err
+			// Saves state to state.json
+			err = saveState(homelabDir, HomelabState{Name: name, Provider: "local", Nodes: nodes, CreatedAt: time.Now(), VMs: launched})
+			if err != nil {
+				return err
+			}
 		}
 	}
+
 	// Verify VM instance is reachable
 	if err := verify(cpName); err != nil {
 		return err
