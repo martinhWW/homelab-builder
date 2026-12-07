@@ -103,7 +103,7 @@ func stubGetKubeconfig(t *testing.T, data string, err error) {
 func stubWaitForNodeReady(t *testing.T, err error) {
 	t.Helper()
 	orig := waitForNodeReadyCheck
-	waitForNodeReadyCheck = func(name string) error {
+	waitForNodeReadyCheck = func(cp string, nodes []string) error {
 		return err
 	}
 	t.Cleanup(func() { waitForNodeReadyCheck = orig })
@@ -282,7 +282,7 @@ func stubCheckNodeReady(t *testing.T, ready bool, err error) *bool {
 	t.Helper()
 	var called bool
 	orig := checkNodeReady
-	checkNodeReady = func(name string) (bool, error) {
+	checkNodeReady = func(cp, node string) (bool, error) {
 		called = true
 		return ready, err
 	}
@@ -406,6 +406,65 @@ func TestStatusLocal(t *testing.T) {
 	}
 }
 
+func TestStatusLocalChecksEveryNodeViaControlPlane(t *testing.T) {
+	// Readiness is always asked of the control plane, once per node, and
+	// reported per node: here worker-2 is the only one not Ready.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state := HomelabState{Name: "homelab", Provider: "local", CreatedAt: time.Now(), VMs: planVMs("homelab", 3)}
+	if err := saveState(filepath.Join(home, ".homelab", "homelab"), state); err != nil {
+		t.Fatalf("saveState() error = %v", err)
+	}
+	stubListInstances(t, `{"list": [
+		{"name": "homelab-cp-1", "state": "Running", "ipv4": ["192.168.64.5"]},
+		{"name": "homelab-worker-1", "state": "Running", "ipv4": ["192.168.64.6"]},
+		{"name": "homelab-worker-2", "state": "Running", "ipv4": ["192.168.64.7"]}
+	]}`, nil)
+	var checks [][2]string
+	orig := checkNodeReady
+	checkNodeReady = func(cp, node string) (bool, error) {
+		checks = append(checks, [2]string{cp, node})
+		return node != "homelab-worker-2", nil
+	}
+	t.Cleanup(func() { checkNodeReady = orig })
+
+	var buf bytes.Buffer
+	if err := statusLocal(&buf, "homelab"); err != nil {
+		t.Fatalf("statusLocal() error = %v", err)
+	}
+
+	wantChecks := [][2]string{
+		{"homelab-cp-1", "homelab-cp-1"},
+		{"homelab-cp-1", "homelab-worker-1"},
+		{"homelab-cp-1", "homelab-worker-2"},
+	}
+	if !slices.Equal(checks, wantChecks) {
+		t.Errorf("readiness checks = %v, want %v", checks, wantChecks)
+	}
+	want := "  VM:        homelab-cp-1 (cp)\n  State:     Running\n  IP:        192.168.64.5\n  k3s node:  ✓ Ready\n" +
+		"  VM:        homelab-worker-1 (worker)\n  State:     Running\n  IP:        192.168.64.6\n  k3s node:  ✓ Ready\n" +
+		"  VM:        homelab-worker-2 (worker)\n  State:     Running\n  IP:        192.168.64.7\n  k3s node:  ✗ NotReady\n"
+	if buf.String() != want {
+		t.Errorf("statusLocal() output = %q, want %q", buf.String(), want)
+	}
+}
+
+func TestStatusLocalNoControlPlane(t *testing.T) {
+	// State without a cp VM must error instead of panicking.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state := HomelabState{Name: "homelab", Provider: "local", CreatedAt: time.Now(), VMs: []VMState{{Name: "homelab-worker-1", Role: "worker"}}}
+	if err := saveState(filepath.Join(home, ".homelab", "homelab"), state); err != nil {
+		t.Fatalf("saveState() error = %v", err)
+	}
+	stubListInstances(t, `{"list": []}`, nil)
+
+	err := statusLocal(io.Discard, "homelab")
+	if err == nil || !strings.Contains(err.Error(), "has no control plane") {
+		t.Fatalf("statusLocal() error = %v, want no control plane error", err)
+	}
+}
+
 // stubCreateSteps stubs every multipass step after the existence check so
 // createLocal can run end to end. It returns the fake HOME and the launch args.
 func stubCreateSteps(t *testing.T, name, list string) (string, *[]string) {
@@ -487,6 +546,46 @@ func TestCreateLocalJoinsWorkers(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "secret-token") {
 		t.Errorf("output contains the node token: %q", buf.String())
+	}
+}
+
+func TestCreateLocalWaitsForAllNodes(t *testing.T) {
+	stubCreateSteps(t, "mylab", `{"list": []}`)
+	stubLaunchNames(t, "")
+	var gotCP string
+	var gotNodes []string
+	orig := waitForNodeReadyCheck
+	waitForNodeReadyCheck = func(cp string, nodes []string) error {
+		gotCP, gotNodes = cp, nodes
+		return nil
+	}
+	t.Cleanup(func() { waitForNodeReadyCheck = orig })
+
+	if err := createLocal(io.Discard, "mylab", 3); err != nil {
+		t.Fatalf("createLocal() error = %v", err)
+	}
+
+	wantNodes := []string{"mylab-cp-1", "mylab-worker-1", "mylab-worker-2"}
+	if gotCP != "mylab-cp-1" || !slices.Equal(gotNodes, wantNodes) {
+		t.Errorf("waited on cp %q nodes %v, want cp %q nodes %v", gotCP, gotNodes, "mylab-cp-1", wantNodes)
+	}
+}
+
+func TestWaitForNodeReadyAllReady(t *testing.T) {
+	var checked []string
+	orig := checkNodeReady
+	checkNodeReady = func(cp, node string) (bool, error) {
+		checked = append(checked, node)
+		return true, nil
+	}
+	t.Cleanup(func() { checkNodeReady = orig })
+
+	nodes := []string{"mylab-cp-1", "mylab-worker-1"}
+	if err := waitForNodeReady("mylab-cp-1", nodes); err != nil {
+		t.Fatalf("waitForNodeReady() error = %v", err)
+	}
+	if !slices.Equal(checked, nodes) {
+		t.Errorf("checked %v, want %v", checked, nodes)
 	}
 }
 

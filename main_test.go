@@ -74,7 +74,7 @@ func TestCreate(t *testing.T) {
 		"✓ VM \"homelab-cp-1\" is up and reachable\n" +
 		"→ Installing k3s...\n" +
 		"✓ k3s installed\n" +
-		"→ Waiting for node to be ready...\n" +
+		"→ Waiting for nodes to be ready...\n" +
 		"🚀 Homelab \"homelab\" is ready!\n" +
 		"  Connect with:\n"
 	kubeconfigPath := filepath.Join(home, ".homelab", "homelab", "kubeconfig")

@@ -175,8 +175,12 @@ func createLocal(w io.Writer, name string, nodes int) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(w, "→ Waiting for node to be ready...")
-	err = waitForNodeReadyCheck(cpName)
+	nodeNames := make([]string, len(vms))
+	for i, vm := range vms {
+		nodeNames[i] = vm.Name
+	}
+	fmt.Fprintln(w, "→ Waiting for nodes to be ready...")
+	err = waitForNodeReadyCheck(cpName, nodeNames)
 	if err != nil {
 		return err
 	}
@@ -205,6 +209,12 @@ func statusLocal(w io.Writer, name string) error {
 		return err
 	}
 
+	cpIndex := slices.IndexFunc(state.VMs, func(v VMState) bool { return v.Role == "cp" })
+	if cpIndex == -1 {
+		return fmt.Errorf("homelab %q has no control plane in state", name)
+	}
+	cpName := state.VMs[cpIndex].Name
+
 	for _, vm := range state.VMs {
 
 		instance, found, err := findInstance(output, vm.Name)
@@ -223,7 +233,7 @@ func statusLocal(w io.Writer, name string) error {
 
 		fmt.Fprintf(w, "  State:     %s\n  IP:        %s\n", instance.State, ip)
 		if instance.State == "Running" {
-			status, err := checkNodeReady(vm.Name)
+			status, err := checkNodeReady(cpName, vm.Name)
 			if err != nil {
 				fmt.Fprintf(w, "  k3s node:  ? unknown (%v)\n", err)
 				continue
@@ -487,30 +497,32 @@ func fetchK3sNodeToken(vm string) (string, error) {
 	return strings.TrimSpace(string(token)), nil
 }
 
-func nodeReadyCheck(vm string) error {
-	if _, err := runMultipass("exec", vm, "--", "sudo", "k3s", "kubectl", "wait", "--for=condition=Ready", "node", "--all", "--timeout=10s"); err != nil {
-		return fmt.Errorf("waiting for k3s node on VM %q to be ready: %w", vm, err)
-	}
-	return nil
-}
-
-func waitForNodeReady(vm string) error {
+// waitForNodeReady polls the control plane until every node is Ready. A node
+// that has not registered yet makes checkNodeReady error, which counts as not
+// Ready. On timeout the error names the nodes that never became Ready.
+func waitForNodeReady(cp string, nodes []string) error {
 	attempts := 10
-	var err error
+	var notReady []string
 	for range attempts {
-		err = nodeReadyCheck(vm)
-		if err == nil {
+		notReady = nil
+		for _, node := range nodes {
+			ready, err := checkNodeReady(cp, node)
+			if err != nil || !ready {
+				notReady = append(notReady, node)
+			}
+		}
+		if len(notReady) == 0 {
 			return nil
 		}
 		time.Sleep(5 * time.Second)
 	}
-	return fmt.Errorf("node on VM %q not ready after %d attempts: %w", vm, attempts, err)
+	return fmt.Errorf("nodes not ready after %d attempts: %s", attempts, strings.Join(notReady, ", "))
 }
 
-func nodeReady(vm string) (bool, error) {
-	output, err := runMultipass("exec", vm, "--", "sudo", "k3s", "kubectl", "get", "nodes", "-o", `jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}`)
+func nodeReady(cp, node string) (bool, error) {
+	output, err := runMultipass("exec", cp, "--", "sudo", "k3s", "kubectl", "get", "node", node, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`)
 	if err != nil {
-		return false, fmt.Errorf("checking node readiness on %q: %w", vm, err)
+		return false, fmt.Errorf("checking node readiness on %q: %w", node, err)
 	}
 	if strings.TrimSpace(string(output)) == "True" {
 		return true, nil
