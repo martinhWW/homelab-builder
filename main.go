@@ -123,7 +123,10 @@ func newCreateCommand() *cobra.Command {
 			case "aws":
 			case "gcp":
 			case "local":
-				return createLocal(cmd.OutOrStdout(), envName, numNodes)
+				err := createLocal(cmd.OutOrStdout(), envName, numNodes)
+				if err != nil {
+					return fmt.Errorf("create failed: %w\n  Rerun `homelab create --name %s --nodes %d` to resume, or `homelab destroy --name %s` to remove what was created", err, envName, numNodes, envName)
+				}
 			}
 			return nil
 		},

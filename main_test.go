@@ -125,10 +125,18 @@ func TestCreateLaunchFails(t *testing.T) {
 	stubListInstances(t, `{"list": []}`, nil)
 	rootCmd := newRootCommand()
 	rootCmd.SetOut(io.Discard)
-	rootCmd.SetArgs([]string{"create", "--name", "faillab"})
+	rootCmd.SetArgs([]string{"create", "--name", "faillab", "--nodes", "3"})
 	err := rootCmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("Expected launch error to be returned, got: %v", err)
+	}
+	for _, hint := range []string{
+		"homelab create --name faillab --nodes 3",
+		"homelab destroy --name faillab",
+	} {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("Expected error to contain hint %q, got: %v", hint, err)
+		}
 	}
 }
 
