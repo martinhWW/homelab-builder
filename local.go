@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 )
@@ -26,63 +27,90 @@ var installK3s = installK3sOnVm
 var getVmInfo = vmInfo
 var getKubeconfig = fetchKubeconfig
 var waitForNodeReadyCheck = waitForNodeReady
-var listInstances = checkMultipass
+var listInstances = listMultipassInstances
 var checkNodeReady = nodeReady
 var deleteVM = deleteInstance
+var getK3sNodeToken = fetchK3sNodeToken
+var installK3sAgent = installK3sAgentOnVm
 
 // ======================================================================
 // Local provider lifecycle
 //
-// create, status, and destroy for Multipass-backed homelabs, plus the ownership check.
+// create, status, and destroy for Multipass-backed homelabs, plus the ownership
+// check and VM planning.
 // ======================================================================
 
-func createLocal(w io.Writer, name string) error {
-	// The Multipass instance name; same as the homelab name.
-	vm := name
-	// Check if Multipass is installed on the host machine
-	output, err := listInstances()
+// createLocal provisions a local homelab with Multipass and k3s:
+//  1. Launch any planned VMs that don't exist yet, saving state after each.
+//  2. Wait until the control-plane VM is reachable.
+//  3. Install k3s on the control plane (skipped if already installed).
+//  4. Save a kubeconfig on the host that points at the control plane's IP.
+//  5. Wait for the node to report Ready.
+//
+// Re-running it is safe: finished steps are skipped.
+func createLocal(w io.Writer, name string, nodes int) error {
+
+	vms := planVMs(name, nodes)
+	// cp = control plane
+	cpName := vms[0].Name
+
+	// Check if there are existing Multipass VMs (fails if Multipass isn't installed)
+	// instances is the raw JSON from 'multipass list'
+	instances, err := listInstances()
 	if err != nil {
 		return err
 	}
 
-	dir, err := envDir(name)
+	// Returns full path of the specified homelab directory (~/.homelab/<name>); not created yet.
+	homelabDir, err := envDir(name)
 	if err != nil {
 		return err
 	}
 
-	// Check if a Multipass VM instance exists with the provided name
-	exists, err := instanceExists(output, vm)
-	if err != nil {
-		return err
-	}
-	if exists {
-		err = checkManagedInstance(dir, vm)
+	launched := []VMState{}
+
+	for _, vm := range vms {
+		// Check if a Multipass VM instance exists with the provided name
+		exists, err := instanceExists(instances, vm.Name)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "• VM %q already exists, skipping launch\n", vm)
-	} else {
-		// Launch new Multipass VM instance
-		launchArgs := buildMultipassLaunchArgs(vm)
-		fmt.Fprintf(w, "→ Launching VM %q...\n", vm)
-		fmt.Fprintf(w, "  multipass %s\n", strings.Join(launchArgs, " "))
-		if err := launch(w, launchArgs); err != nil {
-			return err
-		}
-		err = saveState(dir, HomelabState{Name: name, Provider: "local", Nodes: 1, CreatedAt: time.Now()})
-		if err != nil {
-			return err
+
+		launched = append(launched, vm)
+
+		// If instance with provided name exists, check if it was created using homelab or directly using Multipass.
+		// If a VM with this name already exists, it must belong to this homelab
+		// (a state file exists). Ours: skip the launch. Not ours: return an error.
+		if exists {
+			err = checkManagedInstance(homelabDir, vm.Name)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "• VM %q already exists, skipping launch\n", vm.Name)
+		} else {
+			// Launch new Multipass VM instance
+			launchArgs := buildMultipassLaunchArgs(vm.Name)
+			fmt.Fprintf(w, "→ Launching VM %q...\n", vm.Name)
+			fmt.Fprintf(w, "  multipass %s\n", strings.Join(launchArgs, " "))
+			if err := launch(w, launchArgs); err != nil {
+				return err
+			}
+			// Saves state to state.json
+			err = saveState(homelabDir, HomelabState{Name: name, Provider: "local", Nodes: nodes, CreatedAt: time.Now(), VMs: launched})
+			if err != nil {
+				return err
+			}
 		}
 	}
 
 	// Verify VM instance is reachable
-	if err := verify(vm); err != nil {
+	if err := verify(cpName); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "✓ VM %q is up and reachable\n", vm)
+	fmt.Fprintf(w, "✓ VM %q is up and reachable\n", cpName)
 
 	// Check if K3s is already installed on VM instance
-	installed, err := verifyK3s(vm)
+	installed, err := verifyK3s(cpName)
 	if err != nil {
 		return err
 	}
@@ -90,32 +118,69 @@ func createLocal(w io.Writer, name string) error {
 		fmt.Fprintln(w, "• k3s already installed, skipping")
 	} else {
 		fmt.Fprintln(w, "→ Installing k3s...")
-		err = installK3s(w, vm)
+		err = installK3s(w, cpName)
 		if err != nil {
 			return err
 		}
 		fmt.Fprintln(w, "✓ k3s installed")
 	}
 
-	info, err := getVmInfo(vm)
+	// Gets VMInfo in order to retrieve the IP of the Control Plane instance (which is always the first instance created)
+	info, err := getVmInfo(cpName)
 	if err != nil {
 		return err
 	}
-	ipString, err := parseVMIP(info, vm)
+	cpIP, err := parseVMIP(info, cpName)
 	if err != nil {
 		return err
 	}
-	kubeconfig, err := getKubeconfig(vm)
+
+	if len(vms) > 1 {
+		token, err := getK3sNodeToken(cpName)
+		if err != nil {
+			return err
+		}
+		for _, vm := range vms[1:] {
+			err = verify(vm.Name)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "✓ VM %q is up and reachable\n", vm.Name)
+
+			exists, err := verifyK3s(vm.Name)
+			if err != nil {
+				return err
+			}
+			if exists {
+				fmt.Fprintf(w, "• k3s agent already installed on %q, skipping\n", vm.Name)
+				continue
+			}
+			fmt.Fprintf(w, "→ Installing k3s agent on %q...\n", vm.Name)
+			err = installK3sAgent(w, vm.Name, cpIP, token)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "✓ k3s agent installed on %q\n", vm.Name)
+		}
+	}
+
+	kubeconfig, err := getKubeconfig(cpName)
 	if err != nil {
 		return err
 	}
-	editedKubeconfig := setKubeconfigServer(kubeconfig, ipString)
-	pathToKubeconfig, err := saveKubeconfig(dir, editedKubeconfig)
+	// The retrieved Control Plane VM Instance IP Address is used to replace localhost (127.0.0.1) in the kubeconfig
+	editedKubeconfig := setKubeconfigServer(kubeconfig, cpIP)
+	// Kubeconfig is saved to the specified homelab directory where the state.json lives
+	pathToKubeconfig, err := saveKubeconfig(homelabDir, editedKubeconfig)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(w, "→ Waiting for node to be ready...")
-	err = waitForNodeReadyCheck(vm)
+	nodeNames := make([]string, len(vms))
+	for i, vm := range vms {
+		nodeNames[i] = vm.Name
+	}
+	fmt.Fprintln(w, "→ Waiting for nodes to be ready...")
+	err = waitForNodeReadyCheck(cpName, nodeNames)
 	if err != nil {
 		return err
 	}
@@ -127,74 +192,98 @@ func createLocal(w io.Writer, name string) error {
 }
 
 func statusLocal(w io.Writer, name string) error {
-	// The Multipass instance name; same as the homelab name.
-	vm := name
+
+	dir, err := envDir(name)
+	if err != nil {
+		return err
+	}
+	state, err := loadState(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("homelab %q not found", name)
+	} else if err != nil {
+		return err
+	}
+
 	output, err := listInstances()
 	if err != nil {
 		return err
 	}
-	instance, found, err := findInstance(output, vm)
-	if err != nil {
-		return err
+
+	cpIndex := slices.IndexFunc(state.VMs, func(v VMState) bool { return v.Role == "cp" })
+	if cpIndex == -1 {
+		return fmt.Errorf("homelab %q has no control plane in state", name)
 	}
-	if !found {
-		return fmt.Errorf("homelab %q not found", name)
-	}
-	ip := "none"
-	if len(instance.IPv4) > 0 {
-		ip = instance.IPv4[0]
-	}
-	fmt.Fprintf(w, "  State:     %s\n  IP:        %s\n", instance.State, ip)
-	if instance.State == "Running" {
-		status, err := checkNodeReady(vm)
+	cpName := state.VMs[cpIndex].Name
+
+	for _, vm := range state.VMs {
+
+		instance, found, err := findInstance(output, vm.Name)
 		if err != nil {
-			fmt.Fprintf(w, "  k3s node:  ? unknown (%v)\n", err)
-			return nil
+			return err
 		}
-		if status {
-			fmt.Fprintln(w, "  k3s node:  ✓ Ready")
+		fmt.Fprintf(w, "  VM:        %s (%s)\n", vm.Name, vm.Role)
+		if !found {
+			fmt.Fprintln(w, "  State:     missing")
+			continue
+		}
+		ip := "none"
+		if len(instance.IPv4) > 0 {
+			ip = instance.IPv4[0]
+		}
+
+		fmt.Fprintf(w, "  State:     %s\n  IP:        %s\n", instance.State, ip)
+		if instance.State == "Running" {
+			status, err := checkNodeReady(cpName, vm.Name)
+			if err != nil {
+				fmt.Fprintf(w, "  k3s node:  ? unknown (%v)\n", err)
+				continue
+			}
+			if status {
+				fmt.Fprintln(w, "  k3s node:  ✓ Ready")
+			} else {
+				fmt.Fprintln(w, "  k3s node:  ✗ NotReady")
+			}
 		} else {
-			fmt.Fprintln(w, "  k3s node:  ✗ NotReady")
+			fmt.Fprintln(w, "  k3s node:  - n/a")
 		}
-	} else {
-		fmt.Fprintln(w, "  k3s node:  - n/a")
 	}
 	return nil
 }
 
 func destroyLocal(w io.Writer, name string) error {
-	vm := name
-	output, err := listInstances()
-	if err != nil {
-		return err
-	}
+
 	dir, err := envDir(name)
 	if err != nil {
 		return err
 	}
-	exists, err := instanceExists(output, vm)
+	state, err := loadState(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("homelab %q not found", name)
+	} else if err != nil {
+		return err
+	}
+
+	output, err := listInstances()
 	if err != nil {
 		return err
 	}
-	if exists {
-		err = checkManagedInstance(dir, vm)
+
+	for _, vm := range state.VMs {
+
+		exists, err := instanceExists(output, vm.Name)
 		if err != nil {
 			return err
 		}
-		// Stop here if the delete fails: removing dir would orphan the VM.
-		if err := deleteVM(vm); err != nil {
-			return err
+		if exists {
+			if err := deleteVM(vm.Name); err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "✓ VM %q deleted\n", vm.Name)
+		} else {
+			fmt.Fprintf(w, "• VM %q not found, skipping\n", vm.Name)
 		}
-		fmt.Fprintf(w, "✓ VM %q deleted\n", vm)
-	} else {
-		_, err = loadState(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("homelab %q not found", name)
-		} else if err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "• VM %q not found, cleaning up local files\n", vm)
 	}
+
 	err = os.RemoveAll(dir)
 	if err != nil {
 		return fmt.Errorf("removing %q: %w", dir, err)
@@ -205,11 +294,30 @@ func destroyLocal(w io.Writer, name string) error {
 }
 
 func checkManagedInstance(dir, vm string) error {
-	_, err := loadState(dir)
+	state, err := loadState(dir)
+
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("vm %q exists but was not created by homelab-builder", vm)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+
+	exists := slices.ContainsFunc(state.VMs, func(v VMState) bool { return v.Name == vm })
+	if !exists {
+		return fmt.Errorf("vm %q exists but was not created by homelab-builder", vm)
+	}
+	return nil
+}
+
+// planVMs returns the VMs for a homelab: one control plane, then nodes-1 workers.
+func planVMs(name string, nodes int) []VMState {
+	vms := []VMState{{Name: name + "-cp-1", Role: "cp"}}
+
+	for i := 1; i < nodes; i++ {
+		vms = append(vms, VMState{Name: fmt.Sprintf("%s-worker-%d", name, i), Role: "worker"})
+	}
+	return vms
 }
 
 // ======================================================================
@@ -234,7 +342,7 @@ func runMultipass(args ...string) ([]byte, error) {
 	return output, nil
 }
 
-func checkMultipass() ([]byte, error) {
+func listMultipassInstances() ([]byte, error) {
 	_, err := exec.LookPath("multipass")
 	if err != nil {
 		return nil, fmt.Errorf("multipass not found: %w: install it from https://multipass.run/install", err)
@@ -276,7 +384,7 @@ func buildMultipassLaunchArgs(vm string) []string {
 		"--memory",
 		"4G",
 		"--disk",
-		"30G",
+		"15G",
 	}
 }
 
@@ -364,30 +472,57 @@ func installK3sOnVm(w io.Writer, vm string) error {
 	return nil
 }
 
-func nodeReadyCheck(vm string) error {
-	if _, err := runMultipass("exec", vm, "--", "sudo", "k3s", "kubectl", "wait", "--for=condition=Ready", "node", "--all", "--timeout=10s"); err != nil {
-		return fmt.Errorf("waiting for k3s node on VM %q to be ready: %w", vm, err)
+func installK3sAgentOnVm(w io.Writer, vm, cpIP, token string) error {
+	downloadCmd := `curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh`
+	installCmd := fmt.Sprintf("K3S_URL=https://%s:6443 K3S_TOKEN='%s' sh /tmp/k3s-install.sh", cpIP, token)
+
+	// Pass "sh", "-c", and the full command string as separate arguments to multipass exec
+	cmd := exec.Command("multipass", "exec", vm, "--", "sh", "-c", downloadCmd+" && "+installCmd)
+	cmd.Stdout = w
+	cmd.Stderr = w
+
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to install k3s agent on %q: %w", vm, err)
 	}
+
 	return nil
 }
 
-func waitForNodeReady(vm string) error {
+func fetchK3sNodeToken(vm string) (string, error) {
+	token, err := runMultipass("exec", vm, "--", "sudo", "cat", "/var/lib/rancher/k3s/server/node-token")
+	if err != nil {
+		return "", fmt.Errorf("retrieving k3s token from VM %q: %w", vm, err)
+	}
+
+	return strings.TrimSpace(string(token)), nil
+}
+
+// waitForNodeReady polls the control plane until every node is Ready. A node
+// that has not registered yet makes checkNodeReady error, which counts as not
+// Ready. On timeout the error names the nodes that never became Ready.
+func waitForNodeReady(cp string, nodes []string) error {
 	attempts := 10
-	var err error
+	var notReady []string
 	for range attempts {
-		err = nodeReadyCheck(vm)
-		if err == nil {
+		notReady = nil
+		for _, node := range nodes {
+			ready, err := checkNodeReady(cp, node)
+			if err != nil || !ready {
+				notReady = append(notReady, node)
+			}
+		}
+		if len(notReady) == 0 {
 			return nil
 		}
 		time.Sleep(5 * time.Second)
 	}
-	return fmt.Errorf("node on VM %q not ready after %d attempts: %w", vm, attempts, err)
+	return fmt.Errorf("nodes not ready after %d attempts: %s", attempts, strings.Join(notReady, ", "))
 }
 
-func nodeReady(vm string) (bool, error) {
-	output, err := runMultipass("exec", vm, "--", "sudo", "k3s", "kubectl", "get", "nodes", "-o", `jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}`)
+func nodeReady(cp, node string) (bool, error) {
+	output, err := runMultipass("exec", cp, "--", "sudo", "k3s", "kubectl", "get", "node", node, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`)
 	if err != nil {
-		return false, fmt.Errorf("checking node readiness on %q: %w", vm, err)
+		return false, fmt.Errorf("checking node readiness on %q: %w", node, err)
 	}
 	if strings.TrimSpace(string(output)) == "True" {
 		return true, nil

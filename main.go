@@ -35,6 +35,12 @@ type HomelabState struct {
 	Provider  string    `json:"provider"`
 	Nodes     int       `json:"nodes"`
 	CreatedAt time.Time `json:"createdAt"`
+	VMs       []VMState `json:"vms"`
+}
+
+type VMState struct {
+	Name string `json:"name"` // e.g. "dev-cp-1"
+	Role string `json:"role"` // "cp" or "worker"
 }
 
 // ======================================================================
@@ -117,7 +123,10 @@ func newCreateCommand() *cobra.Command {
 			case "aws":
 			case "gcp":
 			case "local":
-				return createLocal(cmd.OutOrStdout(), envName)
+				err := createLocal(cmd.OutOrStdout(), envName, numNodes)
+				if err != nil {
+					return fmt.Errorf("create failed: %w\n  Rerun `homelab create --name %s --nodes %d` to resume, or `homelab destroy --name %s` to remove what was created", err, envName, numNodes, envName)
+				}
 			}
 			return nil
 		},
@@ -184,16 +193,18 @@ func newListCommand() *cobra.Command {
 			fmt.Fprintln(tw, "NAME\tPROVIDER\tSTATE\tNODES")
 
 			for _, val := range currentStateList {
-				instance, found, err := findInstance(instancesList, val.Name)
-				if err != nil {
-					return err
+				running := 0
+				for _, vm := range val.VMs {
+					instance, found, err := findInstance(instancesList, vm.Name)
+					if err != nil {
+						return err
+					}
+					if found && instance.State == "Running" {
+						running++
+					}
 				}
-				state := "Not found"
 
-				if found {
-					state = instance.State
-				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%d\n", val.Name, val.Provider, state, val.Nodes)
+				fmt.Fprintf(tw, "%s\t%s\t%d/%d Running\t%d\n", val.Name, val.Provider, running, len(val.VMs), val.Nodes)
 			}
 			return tw.Flush()
 		},

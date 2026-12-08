@@ -59,7 +59,7 @@ func TestCreate(t *testing.T) {
 	gotName := stubVerify(t, nil)
 	gotCheckName := stubVerifyK3s(t, false, nil)
 	gotInstallName, _ := stubInstallK3s(t, nil)
-	home := stubKubeconfigSteps(t, "homelab")
+	home := stubKubeconfigSteps(t, "homelab-cp-1")
 	rootCmd := newRootCommand()
 	var buf bytes.Buffer
 	rootCmd.SetOut(&buf)
@@ -69,12 +69,12 @@ func TestCreate(t *testing.T) {
 		t.Fatalf("Error executing command: %v", err)
 	}
 	want := "→ Creating homelab \"homelab\"...\n  Name:      homelab\n  Provider:  local\n  Nodes:     1\n" +
-		"→ Launching VM \"homelab\"...\n" +
-		"  multipass launch 24.04 --name homelab --cpus 2 --memory 4G --disk 30G\n" +
-		"✓ VM \"homelab\" is up and reachable\n" +
+		"→ Launching VM \"homelab-cp-1\"...\n" +
+		"  multipass launch 24.04 --name homelab-cp-1 --cpus 2 --memory 4G --disk 15G\n" +
+		"✓ VM \"homelab-cp-1\" is up and reachable\n" +
 		"→ Installing k3s...\n" +
 		"✓ k3s installed\n" +
-		"→ Waiting for node to be ready...\n" +
+		"→ Waiting for nodes to be ready...\n" +
 		"🚀 Homelab \"homelab\" is ready!\n" +
 		"  Connect with:\n"
 	kubeconfigPath := filepath.Join(home, ".homelab", "homelab", "kubeconfig")
@@ -86,20 +86,20 @@ func TestCreate(t *testing.T) {
 	if !strings.Contains(string(saved), "server: https://192.168.64.5:6443") {
 		t.Errorf("saved kubeconfig server not rewritten to VM IP, got: %q", saved)
 	}
-	if *gotCheckName != "homelab" {
-		t.Errorf("verifyK3s called with %q, want %q", *gotCheckName, "homelab")
+	if *gotCheckName != "homelab-cp-1" {
+		t.Errorf("verifyK3s called with %q, want %q", *gotCheckName, "homelab-cp-1")
 	}
-	if *gotInstallName != "homelab" {
-		t.Errorf("installK3s called with %q, want %q", *gotInstallName, "homelab")
+	if *gotInstallName != "homelab-cp-1" {
+		t.Errorf("installK3s called with %q, want %q", *gotInstallName, "homelab-cp-1")
 	}
 	if buf.String() != want {
 		t.Errorf("Expected output: %q, got: %q", want, buf.String())
 	}
-	if !slices.Equal(*gotArgs, buildMultipassLaunchArgs("homelab")) {
-		t.Errorf("launch called with %v, want %v", *gotArgs, buildMultipassLaunchArgs("homelab"))
+	if !slices.Equal(*gotArgs, buildMultipassLaunchArgs("homelab-cp-1")) {
+		t.Errorf("launch called with %v, want %v", *gotArgs, buildMultipassLaunchArgs("homelab-cp-1"))
 	}
-	if *gotName != "homelab" {
-		t.Errorf("verify called with %q, want %q", *gotName, "homelab")
+	if *gotName != "homelab-cp-1" {
+		t.Errorf("verify called with %q, want %q", *gotName, "homelab-cp-1")
 	}
 }
 
@@ -125,10 +125,18 @@ func TestCreateLaunchFails(t *testing.T) {
 	stubListInstances(t, `{"list": []}`, nil)
 	rootCmd := newRootCommand()
 	rootCmd.SetOut(io.Discard)
-	rootCmd.SetArgs([]string{"create", "--name", "faillab"})
+	rootCmd.SetArgs([]string{"create", "--name", "faillab", "--nodes", "3"})
 	err := rootCmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("Expected launch error to be returned, got: %v", err)
+	}
+	for _, hint := range []string{
+		"homelab create --name faillab --nodes 3",
+		"homelab destroy --name faillab",
+	} {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("Expected error to contain hint %q, got: %v", hint, err)
+		}
 	}
 }
 
@@ -138,7 +146,7 @@ func TestCreateWithName(t *testing.T) {
 	gotName := stubVerify(t, nil)
 	stubVerifyK3s(t, false, nil)
 	gotInstallName, _ := stubInstallK3s(t, nil)
-	stubKubeconfigSteps(t, "mylab")
+	stubKubeconfigSteps(t, "mylab-cp-1")
 	rootCmd := newRootCommand()
 	var buf bytes.Buffer
 	rootCmd.SetOut(&buf)
@@ -147,18 +155,18 @@ func TestCreateWithName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Error executing command: %v", err)
 	}
-	want := "multipass launch 24.04 --name mylab --cpus 2 --memory 4G --disk 30G\n"
+	want := "multipass launch 24.04 --name mylab-cp-1 --cpus 2 --memory 4G --disk 15G\n"
 	if !strings.Contains(buf.String(), want) {
 		t.Errorf("Expected output to contain %q, got: %q", want, buf.String())
 	}
-	if !slices.Equal(*gotArgs, buildMultipassLaunchArgs("mylab")) {
-		t.Errorf("launch called with %v, want %v", *gotArgs, buildMultipassLaunchArgs("mylab"))
+	if !slices.Equal(*gotArgs, buildMultipassLaunchArgs("mylab-cp-1")) {
+		t.Errorf("launch called with %v, want %v", *gotArgs, buildMultipassLaunchArgs("mylab-cp-1"))
 	}
-	if *gotName != "mylab" {
-		t.Errorf("verify called with %q, want %q", *gotName, "mylab")
+	if *gotName != "mylab-cp-1" {
+		t.Errorf("verify called with %q, want %q", *gotName, "mylab-cp-1")
 	}
-	if *gotInstallName != "mylab" {
-		t.Errorf("installK3s called with %q, want %q", *gotInstallName, "mylab")
+	if *gotInstallName != "mylab-cp-1" {
+		t.Errorf("installK3s called with %q, want %q", *gotInstallName, "mylab-cp-1")
 	}
 }
 
@@ -168,7 +176,7 @@ func TestCreateK3sAlreadyInstalled(t *testing.T) {
 	stubVerify(t, nil)
 	stubVerifyK3s(t, true, nil)
 	_, called := stubInstallK3s(t, nil)
-	home := stubKubeconfigSteps(t, "k3slab")
+	home := stubKubeconfigSteps(t, "k3slab-cp-1")
 	rootCmd := newRootCommand()
 	var buf bytes.Buffer
 	rootCmd.SetOut(&buf)
@@ -194,7 +202,7 @@ func TestCreateVMInfoFails(t *testing.T) {
 	stubVerify(t, nil)
 	stubVerifyK3s(t, true, nil)
 	stubInstallK3s(t, nil)
-	stubKubeconfigSteps(t, "k3slab")
+	stubKubeconfigSteps(t, "k3slab-cp-1")
 	stubGetVMInfo(t, "", errors.New("info broke"))
 	rootCmd := newRootCommand()
 	var buf bytes.Buffer
@@ -215,7 +223,7 @@ func TestCreateGetKubeconfigFails(t *testing.T) {
 	stubVerify(t, nil)
 	stubVerifyK3s(t, true, nil)
 	stubInstallK3s(t, nil)
-	home := stubKubeconfigSteps(t, "k3slab")
+	home := stubKubeconfigSteps(t, "k3slab-cp-1")
 	stubGetKubeconfig(t, "", errors.New("read broke"))
 	rootCmd := newRootCommand()
 	rootCmd.SetOut(io.Discard)
@@ -473,7 +481,7 @@ func TestCreateNodeNotReady(t *testing.T) {
 	stubVerify(t, nil)
 	stubVerifyK3s(t, true, nil)
 	stubInstallK3s(t, nil)
-	home := stubKubeconfigSteps(t, "k3slab")
+	home := stubKubeconfigSteps(t, "k3slab-cp-1")
 	stubWaitForNodeReady(t, errors.New("node not ready"))
 	rootCmd := newRootCommand()
 	var buf bytes.Buffer
@@ -642,7 +650,7 @@ func TestDestroyPromptsAndAborts(t *testing.T) {
 	if !strings.Contains(out, "aborted") {
 		t.Errorf("expected an aborted message, got: %q", out)
 	}
-	if *gotDelete != "" {
+	if len(*gotDelete) != 0 {
 		t.Errorf("deleteVM called with %q after the user said no", *gotDelete)
 	}
 	if _, err := loadState(dir); err != nil {
@@ -661,8 +669,8 @@ func TestDestroyPromptsAndConfirms(t *testing.T) {
 	if !strings.Contains(out, "[y/N]") {
 		t.Errorf("expected a confirmation prompt, got: %q", out)
 	}
-	if *gotDelete != "mylab" {
-		t.Errorf("deleteVM called with %q, want %q", *gotDelete, "mylab")
+	if want := []string{"mylab-cp-1"}; !slices.Equal(*gotDelete, want) {
+		t.Errorf("deleteVM called with %q, want %q", *gotDelete, want)
 	}
 }
 
@@ -678,8 +686,8 @@ func TestDestroyForceSkipsPrompt(t *testing.T) {
 	if strings.Contains(out, "[y/N]") {
 		t.Errorf("--force should skip the prompt, got: %q", out)
 	}
-	if *gotDelete != "mylab" {
-		t.Errorf("deleteVM called with %q, want %q", *gotDelete, "mylab")
+	if want := []string{"mylab-cp-1"}; !slices.Equal(*gotDelete, want) {
+		t.Errorf("deleteVM called with %q, want %q", *gotDelete, want)
 	}
 }
 
@@ -753,15 +761,20 @@ func runList(t *testing.T) (string, error) {
 func TestListShowsManagedHomelabs(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	for _, name := range []string{"running", "stopped", "gone"} {
-		s := HomelabState{Name: name, Provider: "local", Nodes: 1}
-		if err := saveState(filepath.Join(home, ".homelab", name), s); err != nil {
+	for _, s := range []HomelabState{
+		{Name: "dev", Provider: "local", Nodes: 3, VMs: planVMs("dev", 3)},
+		{Name: "gone", Provider: "local", Nodes: 1, VMs: planVMs("gone", 1)},
+	} {
+		if err := saveState(filepath.Join(home, ".homelab", s.Name), s); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// "gone" is a VM named like the homelab but not in its state: it must not count.
 	stubListInstances(t, `{"list": [
-		{"name": "running", "state": "Running", "ipv4": ["192.168.64.5"]},
-		{"name": "stopped", "state": "Stopped", "ipv4": []},
+		{"name": "dev-cp-1", "state": "Running", "ipv4": ["192.168.64.5"]},
+		{"name": "dev-worker-1", "state": "Running", "ipv4": ["192.168.64.6"]},
+		{"name": "dev-worker-2", "state": "Stopped", "ipv4": []},
+		{"name": "gone", "state": "Running", "ipv4": ["192.168.64.8"]},
 		{"name": "unrelated", "state": "Running", "ipv4": ["192.168.64.9"]}
 	]}`, nil)
 
@@ -769,10 +782,9 @@ func TestListShowsManagedHomelabs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list error = %v", err)
 	}
-	want := "NAME     PROVIDER  STATE      NODES\n" +
-		"gone     local     Not found  1\n" +
-		"running  local     Running    1\n" +
-		"stopped  local     Stopped    1\n"
+	want := "NAME  PROVIDER  STATE        NODES\n" +
+		"dev   local     2/3 Running  3\n" +
+		"gone  local     0/1 Running  1\n"
 	if out != want {
 		t.Errorf("list output:\n%s\nwant:\n%s", out, want)
 	}
