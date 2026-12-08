@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -1027,5 +1028,154 @@ func TestDestroyLocalCorruptStateVMGone(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dir); statErr != nil {
 		t.Errorf("env dir removed despite corrupt state: %v", statErr)
+	}
+}
+
+// fakeHost is an in-memory Multipass + k3s that remembers which VMs exist and
+// which have k3s installed, so a test can run create, fail, and run it again.
+// failOn names the step ("launch", "install", "agent") and VM that fail once.
+type fakeHost struct {
+	vms        []string
+	k3s        []string
+	failStep   string
+	failVM     string
+	agentsDone []string
+}
+
+func (h *fakeHost) fail(step, vm string) error {
+	if h.failStep == step && h.failVM == vm {
+		h.failStep, h.failVM = "", ""
+		return fmt.Errorf("%s failed on %s", step, vm)
+	}
+	return nil
+}
+
+// stubFakeHost wires every Multipass and k3s step of createLocal and
+// destroyLocal to h, and points HOME at a temp dir. It returns the env dir.
+func stubFakeHost(t *testing.T, h *fakeHost, name string) string {
+	t.Helper()
+	home := stubKubeconfigSteps(t, name+"-cp-1")
+	stubVerify(t, nil)
+	stubJoinSteps(t, "fake-token", nil)
+
+	origList, origLaunch, origVerifyK3s := listInstances, launch, verifyK3s
+	origInstall, origAgent, origDelete := installK3s, installK3sAgent, deleteVM
+	t.Cleanup(func() {
+		listInstances, launch, verifyK3s = origList, origLaunch, origVerifyK3s
+		installK3s, installK3sAgent, deleteVM = origInstall, origAgent, origDelete
+	})
+
+	listInstances = func() ([]byte, error) {
+		entries := make([]string, len(h.vms))
+		for i, vm := range h.vms {
+			entries[i] = fmt.Sprintf(`{"name": %q, "state": "Running"}`, vm)
+		}
+		return []byte(`{"list": [` + strings.Join(entries, ",") + `]}`), nil
+	}
+	launch = func(w io.Writer, args []string) error {
+		vm := args[slices.Index(args, "--name")+1]
+		if err := h.fail("launch", vm); err != nil {
+			return err
+		}
+		h.vms = append(h.vms, vm)
+		return nil
+	}
+	verifyK3s = func(vm string) (bool, error) {
+		return slices.Contains(h.k3s, vm), nil
+	}
+	installK3s = func(w io.Writer, vm string) error {
+		if err := h.fail("install", vm); err != nil {
+			return err
+		}
+		h.k3s = append(h.k3s, vm)
+		return nil
+	}
+	installK3sAgent = func(w io.Writer, vm, cpIP, token string) error {
+		if err := h.fail("agent", vm); err != nil {
+			return err
+		}
+		h.k3s = append(h.k3s, vm)
+		h.agentsDone = append(h.agentsDone, vm)
+		return nil
+	}
+	deleteVM = func(vm string) error {
+		h.vms = slices.DeleteFunc(h.vms, func(v string) bool { return v == vm })
+		return nil
+	}
+	return filepath.Join(home, ".homelab", name)
+}
+
+func TestCreateLocalRerunResumesAfterFailure(t *testing.T) {
+	// A create that fails partway, then a rerun, must end with every VM
+	// launched, tracked in state, running k3s, and each worker joined once.
+	all := []string{"mylab-cp-1", "mylab-worker-1", "mylab-worker-2"}
+	tests := []struct {
+		name, step, vm string
+	}{
+		{"launch fails on cp", "launch", "mylab-cp-1"},
+		{"launch fails on worker", "launch", "mylab-worker-2"},
+		{"k3s install fails", "install", "mylab-cp-1"},
+		{"agent join fails", "agent", "mylab-worker-2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &fakeHost{failStep: tt.step, failVM: tt.vm}
+			dir := stubFakeHost(t, h, "mylab")
+
+			err := createLocal(io.Discard, "mylab", 3)
+			if err == nil || !strings.Contains(err.Error(), tt.step+" failed on "+tt.vm) {
+				t.Fatalf("first createLocal() error = %v, want %s failure on %s", err, tt.step, tt.vm)
+			}
+
+			if err := createLocal(io.Discard, "mylab", 3); err != nil {
+				t.Fatalf("rerun createLocal() error = %v", err)
+			}
+
+			if !slices.Equal(h.vms, all) {
+				t.Errorf("VMs = %v, want %v", h.vms, all)
+			}
+			if !slices.Equal(h.k3s, all) {
+				t.Errorf("k3s installed on %v, want %v", h.k3s, all)
+			}
+			if want := all[1:]; !slices.Equal(h.agentsDone, want) {
+				t.Errorf("agents joined %v, want %v (each exactly once)", h.agentsDone, want)
+			}
+			state, err := loadState(dir)
+			if err != nil {
+				t.Fatalf("loadState() error = %v", err)
+			}
+			if !slices.Equal(state.VMs, planVMs("mylab", 3)) {
+				t.Errorf("state VMs = %+v, want %+v", state.VMs, planVMs("mylab", 3))
+			}
+		})
+	}
+}
+
+func TestDestroyLocalAfterPartialCreate(t *testing.T) {
+	// A homelab left half built by a failed create is fully removed by destroy,
+	// including a recorded VM that has since disappeared.
+	h := &fakeHost{failStep: "launch", failVM: "mylab-worker-2"}
+	dir := stubFakeHost(t, h, "mylab")
+
+	if err := createLocal(io.Discard, "mylab", 3); err == nil {
+		t.Fatal("createLocal() error = nil, want launch failure")
+	}
+	// mylab-worker-1 was deleted outside the tool after the failed create.
+	h.vms = slices.DeleteFunc(h.vms, func(v string) bool { return v == "mylab-worker-1" })
+	h.vms = append(h.vms, "unrelated-vm")
+
+	var buf bytes.Buffer
+	if err := destroyLocal(&buf, "mylab"); err != nil {
+		t.Fatalf("destroyLocal() error = %v", err)
+	}
+
+	if want := []string{"unrelated-vm"}; !slices.Equal(h.vms, want) {
+		t.Errorf("VMs left = %v, want %v", h.vms, want)
+	}
+	if !strings.Contains(buf.String(), `VM "mylab-worker-1" not found, skipping`) {
+		t.Errorf("output missing skip message for mylab-worker-1, got: %q", buf.String())
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("env dir still exists after destroy (stat err = %v)", err)
 	}
 }
