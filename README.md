@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/icon.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/icon-light.svg">
+    <img alt="Homelab Builder icon" src="assets/branding/icon-light.svg" width="160">
+  </picture>
+</p>
+
 # homelab-builder
 
 `homelab` is a CLI for provisioning reproducible Kubernetes homelabs.
